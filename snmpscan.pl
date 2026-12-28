@@ -6,7 +6,7 @@
 #
 #
 # Purpose:
-# Tool for scanning SNMP devices accross wide swaths of IP ranges
+# Tool for scanning SNMP devices across wide swaths of IP ranges
 #
 # Provide two files for input: list of SNMP strings, and a list of CIDRs to scan
 # The script will:
@@ -19,14 +19,13 @@
 #    print out a CSV of the data
 #
 
-use Carp;
-use Data::Dumper;
+use strict;
+use warnings;
 use Getopt::Std;
 use Net::Netmask;
 use Net::Ping;
 use Net::SNMP;
 use Readonly;
-use strict;
 
 sub print_usage;
 sub ping_target($);
@@ -34,8 +33,8 @@ sub get_ips_from_block($);
 sub get_snmp_oid($$);
 sub open_snmp_session($$$);
 sub verify_cidr($);
+sub run(@);
 
-Readonly our $COUNT              => 'COUNT';
 Readonly our $SNMPV1             => 'snmpv1';
 Readonly our $SNMPV2             => 'snmpv2';
 Readonly our $SYSNAME            => 'SYSNAME';
@@ -69,205 +68,219 @@ our $opt_S = 0;
 our $opt_v = 0;
 our $opt_V = 0;
 
-getopts('C:dhnS:vV');
+sub run(@) {
+    my (@args) = @_;
+    local @ARGV = @args;
 
-if ($opt_d) {
-    $DEBUG = 1;
-}
+    $DEBUG     = 0;
+    $DRYRUN    = 0;
+    $VERBOSE   = 0;
+    $file_CIDR = '';
+    $file_SNMP = '';
+    %SCANIP    = ();
+    @SNMP      = ();
+    $opt_C     = 0;
+    $opt_d     = 0;
+    $opt_h     = 0;
+    $opt_n     = 0;
+    $opt_S     = 0;
+    $opt_v     = 0;
+    $opt_V     = 0;
 
-if ($opt_h) {
-    print_usage();
-}
+    getopts('C:dhnS:vV');
 
-if ($opt_n) {
-    $DRYRUN = 1;
-}
-
-if ($opt_v) {
-    $VERBOSE = 1;
-}
-
-if ($opt_V) {
-    print "$progname: $VERSION\n";
-    exit;
-}
-
-if ( !$opt_S ) {
-    print "Missing SNMP String input file\n";
-    print_usage();
-}
-
-if ( !$opt_C ) {
-    print "Missing CIDR Input file\n";
-    print_usage();
-}
-
-$file_SNMP = $opt_S;
-$file_CIDR = $opt_C;
-
-# ----------------------
-# Open SNMP File
-#
-# ----------------------
-print "Open SNMP\n" if $DEBUG;
-open( SNMP, $file_SNMP ) || die "Unable to open SNMP File: '$file_SNMP'\n";
-while (<SNMP>) {
-    chop;
-    my $snmp = $_;
-    push( @SNMP, $snmp );
-
-    print "Adding SNMP String: '$snmp'\n" if $DEBUG or $VERBOSE;
-
-}
-close SNMP;
-
-# ----------------------
-# Open CIDR File
-#
-# ----------------------
-print "Open CIDR\n";
-open( CIDR, $file_CIDR ) || die "Unable to open CIDR File: '$file_CIDR'\n";
-while (<CIDR>) {
-    chop;
-    my $cidr = $_;
-
-    print "Adding CIDR Block: '$cidr'\n" if $DEBUG;
-
-    if ( !verify_cidr($cidr) ) {
-        print "BAD CIDR: '$cidr', SKIPPING\n" if $VERBOSE;
-        next;
+    if ($opt_d) {
+        $DEBUG = 1;
     }
 
-    foreach my $ip ( get_ips_from_block($cidr) ) {
+    if ($opt_h) {
+        print_usage();
+    }
 
-        print "\t$ip\n" if $DEBUG;
+    if ($opt_n) {
+        $DRYRUN = 1;
+    }
 
-        if ( !defined $SCANIP{$ip} ) {
-            my %h;
-            $h{$COUNT}++;
-            $SCANIP{$ip} = \%h;
+    if ($opt_v) {
+        $VERBOSE = 1;
+    }
 
+    if ($opt_V) {
+        print "$progname: $VERSION\n";
+        exit;
+    }
+
+    if ( !$opt_S ) {
+        print "Missing SNMP String input file\n";
+        print_usage();
+    }
+
+    if ( !$opt_C ) {
+        print "Missing CIDR Input file\n";
+        print_usage();
+    }
+
+    $file_SNMP = $opt_S;
+    $file_CIDR = $opt_C;
+
+    # ----------------------
+    # Open SNMP File
+    #
+    # ----------------------
+    print "Open SNMP\n" if $DEBUG;
+    open( SNMP, $file_SNMP ) || die "Unable to open SNMP File: '$file_SNMP'\n";
+    while (<SNMP>) {
+        chop;
+        my $snmp = $_;
+        push( @SNMP, $snmp );
+
+        print "Adding SNMP String: '$snmp'\n" if $DEBUG or $VERBOSE;
+
+    }
+    close SNMP;
+
+    # ----------------------
+    # Open CIDR File
+    #
+    # ----------------------
+    open( CIDR, $file_CIDR ) || die "Unable to open CIDR File: '$file_CIDR'\n";
+    while (<CIDR>) {
+        chop;
+        my $cidr = $_;
+
+        print "Adding CIDR Block: '$cidr'\n" if $DEBUG;
+
+        if ( !verify_cidr($cidr) ) {
+            print "BAD CIDR: '$cidr', SKIPPING\n" if $VERBOSE;
+            next;
+        }
+
+        foreach my $ip ( get_ips_from_block($cidr) ) {
+
+            print "\t$ip\n" if $DEBUG;
+
+            if ( !defined $SCANIP{$ip} ) {
+                $SCANIP{$ip} = {};
+            }
+
+        }
+    }
+    close CIDR;
+
+    print "Using " . scalar( keys(%SCANIP) ) . " IP Addresses\n" if $VERBOSE;
+
+    if ($DRYRUN) {
+        return;
+    }
+
+    # ----------------------
+    # Scan the IPs
+    #
+    # ----------------------
+    foreach my $ip ( sort( keys(%SCANIP) ) ) {
+        my $snmp_ver;
+        my $snmp_string;
+        my $ipref = $SCANIP{$ip};
+
+        print "$ip: " if $VERBOSE;
+
+        if ( !ping_target($ip) ) {
+            print "SKIP\n" if $VERBOSE;
+            next;
         }
         else {
-            $SCANIP{$ip}->{$COUNT}++;
-            print "$ip added $COUNT times\n" if $DEBUG;
+            print "\n"                       if $VERBOSE;
+            print "PINGABLE $ip, continue\n" if $DEBUG;
         }
 
-    }
-}
-close CIDR;
+        foreach my $v (@SNMPVER) {
+            $snmp_ver = $v;
 
-print "Using " . scalar( keys(%SCANIP) ) . " IP Addresses\n" if $VERBOSE;
+            print "\tSNMP VER: $v\n" if $VERBOSE;
 
-if ($DRYRUN) {
-    exit;
-}
+            foreach my $s (@SNMP) {
+                my $session;
+                my $sysname;
+                my $sysloc;
+                my $syscont;
+                my $sysuptime;
+                $snmp_string = $s;
 
-# ----------------------
-# Scan the IPs
-#
-# ----------------------
-foreach my $ip ( sort( keys(%SCANIP) ) ) {
-    my $snmp_ver;
-    my $snmp_string;
-    my $ipref = $SCANIP{$ip};
+                print "\t\tSNMP STR: $s\n" if $VERBOSE;
 
-    print "$ip: " if $VERBOSE;
+                if ( defined( $session = open_snmp_session( $ip, $snmp_string, $snmp_ver ) ) ) {
+                    my $result_ref;
 
-    if ( !ping_target($ip) ) {
-        print "SKIP\n" if $VERBOSE;
-        next;
-    }
-    else {
-        print "\n"                       if $VERBOSE;
-        print "PINGABLE $ip, continue\n" if $DEBUG;
-    }
+                    #
+                    # IF THE FIRST QUERY MISSES, SKIP THE REST AND GO TO THE NEXT STRING/VER
+                    #
+                    if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSNAME ) ) ) {
+                        print "SYSNAME: Unknown\n"  if $DEBUG;
+                        print "\t\t\tNO RESPONSE\n" if $VERBOSE;
+                        next;
+                    }
+                    $sysname = $result_ref->{$SNMP_OID_SYSNAME};
 
-    foreach my $v (@SNMPVER) {
-        $snmp_ver = $v;
+                    if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSLOC ) ) ) {
+                        print "LOCATION: Unknown\n" if $DEBUG;
+                        $sysloc = 'none found';
+                    }
+                    $sysloc = $result_ref->{$SNMP_OID_SYSLOC};
 
-        print "\tSNMP VER: $v\n" if $VERBOSE;
+                    if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSCONT ) ) ) {
+                        print "CONTACT: Unknown\n" if $DEBUG;
+                        $syscont = 'none found';
+                    }
+                    $syscont = $result_ref->{$SNMP_OID_SYSCONT};
 
-        foreach my $s (@SNMP) {
-            my $session;
-            my $sysname;
-            my $sysloc;
-            my $syscont;
-            my $sysuptime;
-            $snmp_string = $s;
+                    if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSUPTIME ) ) ) {
+                        print "SYSUPTIME: Unknown\n" if $DEBUG;
+                        $sysuptime = 'none found';
+                    }
+                    $sysuptime = $result_ref->{$SNMP_OID_SYSUPTIME};
 
-            print "\t\tSNMP STR: $s\n" if $VERBOSE;
+                    $ipref->{$SYSNAME}    = $sysname;
+                    $ipref->{$SYSLOC}     = $sysloc;
+                    $ipref->{$SYSCONT}    = $syscont;
+                    $ipref->{$SYSUPTIME}  = $sysuptime;
+                    $ipref->{$SNMPVER}    = $snmp_ver;
+                    $ipref->{$SNMPSTRING} = $snmp_string;
+                    $ipref->{$SNMPREADY}  = 1;
 
-            if ( defined( $session = open_snmp_session( $ip, $snmp_string, $snmp_ver ) ) ) {
-                my $result_ref;
+                    print "SYSNAME: '$sysname'\n"       if $DEBUG;
+                    print "SYSLOC: '$sysloc'\n"         if $DEBUG;
+                    print "SYSCONT: '$syscont'\n"       if $DEBUG;
+                    print "SYSUPTIME: '$sysuptime'\n"   if $DEBUG;
+                    print "SYSVER: '$snmp_ver'\n"       if $DEBUG;
+                    print "SYSSTRING: '$snmp_string'\n" if $DEBUG;
 
-                #
-                # IF THE FIRST QUERY MISSES, SKIP THE REST AND GO TO THE NEXT STRING/VER
-                #
-                if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSNAME ) ) ) {
-                    print "SYSNAME: Unknown\n"  if $DEBUG;
-                    print "\t\t\tNO RESPONSE\n" if $VERBOSE;
-                    next;
+                    goto SNMP_NEXT;
                 }
-                $sysname = $result_ref->{$SNMP_OID_SYSNAME};
-
-                if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSLOC ) ) ) {
-                    print "LOCATION: Unknown\n" if $DEBUG;
-                    $sysloc = 'none found';
+                else {
+                    print "Cannot open session: $ip, $snmp_string, $snmp_ver\n" if $DEBUG;
                 }
-                $sysloc = $result_ref->{$SNMP_OID_SYSLOC};
-
-                if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSCONT ) ) ) {
-                    print "CONTACT: Unknown\n" if $DEBUG;
-                    $syscont = 'none found';
-                }
-                $syscont = $result_ref->{$SNMP_OID_SYSCONT};
-
-                if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSUPTIME ) ) ) {
-                    print "SYSUPTIME: Unknown\n" if $DEBUG;
-                    $sysuptime = 'none found';
-                }
-                $sysuptime = $result_ref->{$SNMP_OID_SYSUPTIME};
-
-                $ipref->{$SYSNAME}    = $sysname;
-                $ipref->{$SYSLOC}     = $sysloc;
-                $ipref->{$SYSCONT}    = $syscont;
-                $ipref->{$SYSUPTIME}  = $sysuptime;
-                $ipref->{$SNMPVER}    = $snmp_ver;
-                $ipref->{$SNMPSTRING} = $snmp_string;
-                $ipref->{$SNMPREADY}  = 1;
-
-                print "SYSNAME: '$sysname'\n"       if $DEBUG;
-                print "SYSLOC: '$sysloc'\n"         if $DEBUG;
-                print "SYSCONT: '$syscont'\n"       if $DEBUG;
-                print "SYSUPTIME: '$sysuptime'\n"   if $DEBUG;
-                print "SYSVER: '$snmp_ver'\n"       if $DEBUG;
-                print "SYSSTRING: '$snmp_string'\n" if $DEBUG;
-
-                goto SNMP_NEXT;
             }
-            else {
-                print "Cannot open session: $ip, $snmp_string, $snmp_ver\n" if $DEBUG;
-            }
+          SNMP_NEXT:
         }
-      SNMP_NEXT:
     }
-}
 
-# ---------------------------
-# Output Section
-# ---------------------------
-foreach my $ip ( sort { $a <=> $b } ( keys(%SCANIP) ) ) {
-    if ( $SCANIP{$ip}->{$SNMPREADY} ) {
-        my $ipref       = $SCANIP{$ip};
-        my $sysname     = $ipref->{$SYSNAME};
-        my $sysloc      = $ipref->{$SYSLOC};
-        my $syscont     = $ipref->{$SYSCONT};
-        my $sysuptime   = $ipref->{$SYSUPTIME};
-        my $snmp_ver    = $ipref->{$SNMPVER};
-        my $snmp_string = $ipref->{$SNMPSTRING};
-        print "$ip,$snmp_ver,$snmp_string,$sysname,$sysloc,$syscont\n";
+    # ---------------------------
+    # Output Section
+    # ---------------------------
+    foreach my $ip ( sort { $a <=> $b } ( keys(%SCANIP) ) ) {
+        if ( $SCANIP{$ip}->{$SNMPREADY} ) {
+            my $ipref       = $SCANIP{$ip};
+            my $sysname     = $ipref->{$SYSNAME};
+            my $sysloc      = $ipref->{$SYSLOC};
+            my $syscont     = $ipref->{$SYSCONT};
+            my $sysuptime   = $ipref->{$SYSUPTIME};
+            my $snmp_ver    = $ipref->{$SNMPVER};
+            my $snmp_string = $ipref->{$SNMPSTRING};
+            print "$ip,$snmp_ver,$snmp_string,$sysname,$sysloc,$syscont\n";
+        }
     }
+
+    return;
 }
 
 #----------------------------------------------------------------
@@ -297,7 +310,7 @@ sub open_snmp_session($$$) {
     );
 
     if ($error) {
-        print( "Failed to Open SNMP Session with $ip: " . $error ) if $DEBUG;
+        print( "Failed to Open SNMP Session with $ip: " . $error . "\n" ) if $DEBUG;
     }
 
     $session;
@@ -306,7 +319,7 @@ sub open_snmp_session($$$) {
 #----------------------------------------------------------------
 sub get_ips_from_block($) {
     my ($cidr) = @_;
-    my $block  = new Net::Netmask($cidr);
+    my $block  = Net::Netmask->new($cidr);
     my @ips    = $block->enumerate();
     @ips;
 }
@@ -317,17 +330,11 @@ sub ping_target($) {
     my $P        = Net::Ping->new("icmp");
     my $ret      = 0;
 
-    # LOG( LOG_DEBUG, "CHECK LINK $TARGET" );
-
     if ( $P->ping($target) ) {
         $ret = 1;
-
-        # LOG( LOG_DEBUG, "LINK UP" );
     }
     else {
         $ret = 0;
-
-        # LOG( LOG_DEBUG, "LINK DOWN: $target" );
     }
     $ret;
 }
@@ -401,3 +408,6 @@ sub print_usage {
     exit;
 }
 
+run(@ARGV) unless caller;
+
+1;
