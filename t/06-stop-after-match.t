@@ -7,6 +7,11 @@ use Test::More;
 my $script = "$FindBin::Bin/../snmpscan.pl";
 require $script;
 
+{
+    package FakeSession;
+    sub close { return 1 }
+}
+
 sub write_file {
     my ( $path, $content ) = @_;
     open( my $fh, '>', $path ) or die "Unable to write $path: $!";
@@ -26,9 +31,10 @@ sub capture_run {
     return $stdout;
 }
 
-my $dir  = tempdir( CLEANUP => 1 );
-my $snmp = "$dir/communities.txt";
-my $cidr = "$dir/cidrs.txt";
+my $header = "ip,snmp_version,community,sysName,sysLocation,sysContact,sysUpTime\n";
+my $dir    = tempdir( CLEANUP => 1 );
+my $snmp   = "$dir/communities.txt";
+my $cidr   = "$dir/cidrs.txt";
 write_file( $snmp, "public\nprivate\n" );
 write_file( $cidr, "192.0.2.10/32\n" );
 
@@ -55,7 +61,7 @@ write_file( $cidr, "192.0.2.10/32\n" );
     my $stdout = capture_run( '-s', '-S', $snmp, '-C', $cidr );
     is(
         $stdout,
-        "192.0.2.10,snmpv2,public,v2-host,rack-12,noc\n",
+        $header . "192.0.2.10,snmpv2,public,v2-host,rack-12,noc,12345\n",
         'SNMPv2 match is kept even when SNMPv1 would also succeed'
     );
     is( scalar(@opened), 1, 'scan opens only the first matching session' );
@@ -88,7 +94,7 @@ write_file( $cidr, "192.0.2.10/32\n" );
     my $stdout = capture_run( '-s', '-S', $snmp, '-C', $cidr );
     is(
         $stdout,
-        "192.0.2.10,snmpv1,public,v1-only,rack-9,ops\n",
+        $header . "192.0.2.10,snmpv1,public,v1-only,rack-9,ops,7\n",
         'SNMPv1 is still used when SNMPv2 does not match'
     );
     ok( scalar( grep { $_->[2] eq 'snmpv2' } @opened ) >= 1, 'SNMPv2 is attempted first' );

@@ -70,6 +70,7 @@ write_file( $cidr, "192.0.2.10/32\n" );
 
     package FakeSNMPSession;
     sub get_request { return undef }
+    sub close       { return 1 }
 }
 
 {
@@ -132,7 +133,8 @@ write_file( $cidr, "192.0.2.10/32\n" );
     my $stdout = capture_run( '-t', '1', '-r', '0', '-p', '1.5', '-S', $snmp, '-C', $cidr );
     is(
         $stdout,
-        "192.0.2.10,snmpv2,********,core-sw1,rack-12,noc\n",
+        "ip,snmp_version,community,sysName,sysLocation,sysContact,sysUpTime\n"
+          . "192.0.2.10,snmpv2,********,core-sw1,rack-12,noc,12345\n",
         'scan still succeeds with custom timeout and retry flags'
     );
     is( $ping_timeouts[0], '1.5', 'custom ping timeout is passed to Net::Ping' );

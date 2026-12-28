@@ -12,7 +12,7 @@
 # The script will:
 #    import the list of SNMP strings
 #    import the list of CIDRs and generate the IPs to check
-#    ping each IP first, and skip if no response
+#    ping each IP first, and skip if no response unless -P is set
 #    Start to scan the IP with V2 first going though the SNMP strings until one responds
 #    Gather System Name, Location, and contact info
 #    Loop until all IPs have been checked
@@ -29,11 +29,12 @@ use Readonly;
 use Socket qw(inet_aton);
 use Storable qw(nfreeze thaw);
 
-sub print_usage;
+sub print_usage(;$$);
 sub ping_target($);
 sub get_ips_from_block($);
 sub get_snmp_oid($$);
 sub open_snmp_session($$$);
+sub close_snmp_session($);
 sub verify_cidr($);
 sub run(@);
 sub normalize_input_line($);
@@ -43,6 +44,12 @@ sub scan_host($);
 sub apply_scan_match($$);
 sub scan_hosts(@);
 sub parse_scan_options;
+sub csv_field($);
+sub csv_row(@);
+sub emit_csv(@);
+sub progress($);
+sub sort_ipv4(@);
+sub usage_error($);
 
 Readonly our $SNMPV1             => 'snmpv1';
 Readonly our $SNMPV2             => 'snmpv2';
@@ -61,17 +68,23 @@ Readonly our $DEFAULT_SNMP_TIMEOUT => 2;
 Readonly our $DEFAULT_SNMP_RETRIES => 1;
 Readonly our $DEFAULT_PING_TIMEOUT => 2;
 Readonly our $DEFAULT_CONCURRENCY  => 1;
+Readonly our $DEFAULT_MIN_PREFIX   => 16;
 Readonly our $REDACTED_COMMUNITY   => '********';
+Readonly our @CSV_HEADER           => qw(
+  ip snmp_version community sysName sysLocation sysContact sysUpTime
+);
 
 my $VERSION   = "v0.1.0";
 my $DEBUG     = 0;
 my $DRYRUN    = 0;
 my $VERBOSE   = 0;
 my $SHOW_COMMUNITY = 0;
+my $SKIP_PING      = 0;
 my $SNMP_TIMEOUT   = $DEFAULT_SNMP_TIMEOUT;
 my $SNMP_RETRIES   = $DEFAULT_SNMP_RETRIES;
 my $PING_TIMEOUT   = $DEFAULT_PING_TIMEOUT;
 my $CONCURRENCY    = $DEFAULT_CONCURRENCY;
+my $MIN_PREFIX     = $DEFAULT_MIN_PREFIX;
 my $progname  = ( split( /\//, $0 ) )[-1];
 my $file_CIDR = '';
 my $file_SNMP = '';
@@ -83,7 +96,9 @@ our $opt_C = 0;
 our $opt_d = 0;
 our $opt_h = 0;
 our $opt_j;
+our $opt_m;
 our $opt_n = 0;
+our $opt_P = 0;
 our $opt_p;
 our $opt_r;
 our $opt_s = 0;
@@ -100,10 +115,12 @@ sub run(@) {
     $DRYRUN    = 0;
     $VERBOSE   = 0;
     $SHOW_COMMUNITY = 0;
+    $SKIP_PING      = 0;
     $SNMP_TIMEOUT   = $DEFAULT_SNMP_TIMEOUT;
     $SNMP_RETRIES   = $DEFAULT_SNMP_RETRIES;
     $PING_TIMEOUT   = $DEFAULT_PING_TIMEOUT;
     $CONCURRENCY    = $DEFAULT_CONCURRENCY;
+    $MIN_PREFIX     = $DEFAULT_MIN_PREFIX;
     $file_CIDR = '';
     $file_SNMP = '';
     %SCANIP    = ();
@@ -112,7 +129,9 @@ sub run(@) {
     $opt_d     = 0;
     $opt_h     = 0;
     $opt_j     = undef;
+    $opt_m     = undef;
     $opt_n     = 0;
+    $opt_P     = 0;
     $opt_p     = undef;
     $opt_r     = undef;
     $opt_s     = 0;
@@ -121,14 +140,16 @@ sub run(@) {
     $opt_v     = 0;
     $opt_V     = 0;
 
-    getopts('C:dhj:np:r:sS:t:vV');
+    if ( !getopts('C:dhj:m:nPp:r:sS:t:vV') ) {
+        usage_error("Invalid option\n");
+    }
 
     if ($opt_d) {
         $DEBUG = 1;
     }
 
     if ($opt_h) {
-        print_usage();
+        print_usage( \*STDOUT, 0 );
     }
 
     if ($opt_n) {
@@ -143,6 +164,10 @@ sub run(@) {
         $SHOW_COMMUNITY = 1;
     }
 
+    if ($opt_P) {
+        $SKIP_PING = 1;
+    }
+
     if ($opt_V) {
         print "$progname: $VERSION\n";
         exit;
@@ -151,80 +176,58 @@ sub run(@) {
     parse_scan_options();
 
     if ( !$opt_S ) {
-        print "Missing SNMP String input file\n";
-        print_usage();
+        usage_error("Missing SNMP String input file\n");
     }
 
     if ( !$opt_C ) {
-        print "Missing CIDR Input file\n";
-        print_usage();
+        usage_error("Missing CIDR Input file\n");
     }
 
     $file_SNMP = $opt_S;
     $file_CIDR = $opt_C;
 
-    # ----------------------
-    # Open SNMP File
-    #
-    # ----------------------
-    print "Open SNMP\n" if $DEBUG;
-    open( SNMP, $file_SNMP ) || die "Unable to open SNMP File: '$file_SNMP'\n";
-    while (<SNMP>) {
-        my $snmp = normalize_input_line($_);
+    progress("Open SNMP\n") if $DEBUG;
+    open( my $snmp_fh, '<', $file_SNMP ) or die "Unable to open SNMP File: '$file_SNMP'\n";
+    while ( my $line = <$snmp_fh> ) {
+        my $snmp = normalize_input_line($line);
         next if $snmp eq '' || $snmp =~ /\A#/;
         push( @SNMP, $snmp );
 
-        print "Adding SNMP String: '" . redact_community($snmp) . "'\n" if $DEBUG or $VERBOSE;
-
+        progress( "Adding SNMP String: '" . redact_community($snmp) . "'\n" ) if $DEBUG or $VERBOSE;
     }
-    close SNMP;
+    close $snmp_fh;
 
-    # ----------------------
-    # Open CIDR File
-    #
-    # ----------------------
-    open( CIDR, $file_CIDR ) || die "Unable to open CIDR File: '$file_CIDR'\n";
-    while (<CIDR>) {
-        my $cidr = normalize_input_line($_);
+    open( my $cidr_fh, '<', $file_CIDR ) or die "Unable to open CIDR File: '$file_CIDR'\n";
+    while ( my $line = <$cidr_fh> ) {
+        my $cidr = normalize_input_line($line);
         $cidr =~ s/\s*#.*\z//;
         $cidr =~ s/\s+\z//;
         next if $cidr eq '';
 
-        print "Adding CIDR Block: '$cidr'\n" if $DEBUG;
+        progress("Adding CIDR Block: '$cidr'\n") if $DEBUG;
 
         if ( !verify_cidr($cidr) ) {
-            print "BAD CIDR: '$cidr', SKIPPING\n" if $VERBOSE;
+            progress("BAD CIDR: '$cidr', SKIPPING\n") if $VERBOSE;
             next;
         }
 
         foreach my $ip ( get_ips_from_block($cidr) ) {
-
-            print "\t$ip\n" if $DEBUG;
-
-            if ( !defined $SCANIP{$ip} ) {
-                $SCANIP{$ip} = {};
-            }
-
+            progress("\t$ip\n") if $DEBUG;
+            $SCANIP{$ip} = {} unless defined $SCANIP{$ip};
         }
     }
-    close CIDR;
+    close $cidr_fh;
 
-    print "Using " . scalar( keys(%SCANIP) ) . " IP Addresses\n" if $VERBOSE;
+    progress( "Using " . scalar( keys(%SCANIP) ) . " IP Addresses\n" ) if $VERBOSE;
 
     if ($DRYRUN) {
         return;
     }
 
-    # ----------------------
-    # Scan the IPs
-    #
-    # ----------------------
-    scan_hosts( sort { unpack( 'N', inet_aton($a) ) <=> unpack( 'N', inet_aton($b) ) } keys(%SCANIP) );
+    scan_hosts( sort_ipv4( keys(%SCANIP) ) );
 
-    # ---------------------------
-    # Output Section
-    # ---------------------------
-    foreach my $ip ( sort { unpack( 'N', inet_aton($a) ) <=> unpack( 'N', inet_aton($b) ) } ( keys(%SCANIP) ) ) {
+    emit_csv(@CSV_HEADER);
+    foreach my $ip ( sort_ipv4( keys(%SCANIP) ) ) {
         if ( $SCANIP{$ip}->{$SNMPREADY} ) {
             my $ipref       = $SCANIP{$ip};
             my $sysname     = $ipref->{$SYSNAME};
@@ -233,7 +236,7 @@ sub run(@) {
             my $sysuptime   = $ipref->{$SYSUPTIME};
             my $snmp_ver    = $ipref->{$SNMPVER};
             my $snmp_string = redact_community( $ipref->{$SNMPSTRING} );
-            print "$ip,$snmp_ver,$snmp_string,$sysname,$sysloc,$syscont\n";
+            emit_csv( $ip, $snmp_ver, $snmp_string, $sysname, $sysloc, $syscont, $sysuptime );
         }
     }
 
@@ -250,12 +253,12 @@ sub get_snmp_oid($$) {
 
     my $result = $session->get_request( -varbindlist => [$oid], );
     if ( !defined $result ) {
-        print "get_snmp_oid() NO Result for $oid\n" if $DEBUG;
+        progress("get_snmp_oid() NO Result for $oid\n") if $DEBUG;
         return;
     }
 
     if ( !defined oid_value( $result, $oid ) ) {
-        print "get_snmp_oid() missing OID $oid\n" if $DEBUG;
+        progress("get_snmp_oid() missing OID $oid\n") if $DEBUG;
         return;
     }
 
@@ -275,10 +278,18 @@ sub open_snmp_session($$$) {
     );
 
     if ($error) {
-        print( "Failed to Open SNMP Session with $ip: " . $error . "\n" ) if $DEBUG;
+        progress( "Failed to Open SNMP Session with $ip: " . $error . "\n" ) if $DEBUG;
     }
 
     $session;
+}
+
+#----------------------------------------------------------------
+sub close_snmp_session($) {
+    my ($session) = @_;
+    return unless $session;
+    $session->close();
+    return;
 }
 
 #----------------------------------------------------------------
@@ -291,6 +302,10 @@ sub get_ips_from_block($) {
         return;
     }
     my @ips = $block->enumerate();
+    if ( $block->bits() < 31 && @ips >= 2 ) {
+        shift @ips;
+        pop @ips;
+    }
     @ips;
 }
 
@@ -331,57 +346,69 @@ sub verify_cidr($) {
         $mask = 32;
     }
     else {
-        print "BAD CIDR:$cidr\n" if $DEBUG or $VERBOSE;
+        progress("BAD CIDR:$cidr\n") if $DEBUG or $VERBOSE;
         return $ret;
     }
 
-    if ( $a > 0 && $a < 239 ) {
+    if ( $a >= 1 && $a <= 223 && $a != 127 ) {
         if ( $b >= 0 && $b < 256 ) {
             if ( $c >= 0 && $c < 256 ) {
                 if ( $d >= 0 && $d < 256 ) {
-                    if ( $mask > 16 && $mask < 33 ) {
+                    if ( $mask >= $MIN_PREFIX && $mask <= 32 ) {
                         $ret = 1;
                     }
                     else {
-                        print "CIDR:$cidr -> BAD MASK: $mask\n" if $DEBUG or $VERBOSE;
+                        progress("CIDR:$cidr -> BAD MASK: $mask\n") if $DEBUG or $VERBOSE;
                     }
                 }
                 else {
-                    print "CIDR:$cidr -> FOURTH OCTET OUT OF RANGE: $d\n" if $DEBUG or $VERBOSE;
+                    progress("CIDR:$cidr -> FOURTH OCTET OUT OF RANGE: $d\n") if $DEBUG or $VERBOSE;
                 }
             }
             else {
-                print "CIDR:$cidr -> THIRD OCTET OUT OF RANGE: $c\n" if $DEBUG or $VERBOSE;
+                progress("CIDR:$cidr -> THIRD OCTET OUT OF RANGE: $c\n") if $DEBUG or $VERBOSE;
             }
         }
         else {
-            print "CIDR:$cidr -> SECOND OCTET OUT OF RANGE: $b\n" if $DEBUG or $VERBOSE;
+            progress("CIDR:$cidr -> SECOND OCTET OUT OF RANGE: $b\n") if $DEBUG or $VERBOSE;
         }
     }
     else {
-        print "CIDR:$cidr -> FIRST OCTET OUT OF RANGE: $a\n" if $DEBUG or $VERBOSE;
+        progress("CIDR:$cidr -> FIRST OCTET OUT OF RANGE: $a\n") if $DEBUG or $VERBOSE;
     }
 
     $ret;
 }
 
 #----------------------------------------------------------------
-sub print_usage {
-    print "$progname [options]\n";
-    print "\tOptions:\n";
-    print "\t-C File of CIDRs to scan\n";
-    print "\t-S File of SNMP Strings to use\n";
-    print "\t-v Be Verbose\n";
-    print "\t-V print version info\n";
-    print "\t-h print this message\n";
-    print "\t-n Dry Run, dont do anything\n";
-    print "\t-d Turn on DEBUG\n";
-    print "\t-s Show community strings in cleartext (default is redacted)\n";
-    print "\t-t SNMP timeout in seconds (default $DEFAULT_SNMP_TIMEOUT)\n";
-    print "\t-r SNMP retries (default $DEFAULT_SNMP_RETRIES)\n";
-    print "\t-p Ping timeout in seconds (default $DEFAULT_PING_TIMEOUT)\n";
-    print "\t-j Worker concurrency (default $DEFAULT_CONCURRENCY)\n";
-    exit;
+sub print_usage(;$$) {
+    my ( $fh, $code ) = @_;
+    $fh   = \*STDOUT unless $fh;
+    $code = 0        unless defined $code;
+    print {$fh} "$progname [options]\n";
+    print {$fh} "\tOptions:\n";
+    print {$fh} "\t-C File of CIDRs to scan\n";
+    print {$fh} "\t-S File of SNMP Strings to use\n";
+    print {$fh} "\t-v Be Verbose\n";
+    print {$fh} "\t-V print version info\n";
+    print {$fh} "\t-h print this message\n";
+    print {$fh} "\t-n Dry Run, dont do anything\n";
+    print {$fh} "\t-d Turn on DEBUG\n";
+    print {$fh} "\t-s Show community strings in cleartext (default is redacted)\n";
+    print {$fh} "\t-t SNMP timeout in seconds (default $DEFAULT_SNMP_TIMEOUT)\n";
+    print {$fh} "\t-r SNMP retries (default $DEFAULT_SNMP_RETRIES)\n";
+    print {$fh} "\t-p Ping timeout in seconds (default $DEFAULT_PING_TIMEOUT)\n";
+    print {$fh} "\t-P Skip ICMP ping and probe SNMP directly\n";
+    print {$fh} "\t-j Worker concurrency (default $DEFAULT_CONCURRENCY)\n";
+    print {$fh} "\t-m Minimum CIDR prefix length (default $DEFAULT_MIN_PREFIX)\n";
+    exit $code;
+}
+
+#----------------------------------------------------------------
+sub usage_error($) {
+    my ($message) = @_;
+    print STDERR $message if defined $message && $message ne '';
+    print_usage( \*STDERR, 1 );
 }
 
 #----------------------------------------------------------------
@@ -432,7 +459,50 @@ sub parse_scan_options {
           unless $opt_j =~ /\A[1-9]\d*\z/;
         $CONCURRENCY = $opt_j;
     }
+    if ( defined $opt_m ) {
+        die "$progname: minimum prefix length must be an integer from 0 to 32\n"
+          unless $opt_m =~ /\A\d+\z/ && $opt_m >= 0 && $opt_m <= 32;
+        $MIN_PREFIX = $opt_m;
+    }
     return;
+}
+
+#----------------------------------------------------------------
+sub csv_field($) {
+    my ($field) = @_;
+    $field = '' unless defined $field;
+    if ( $field =~ /[",\r\n]/ ) {
+        $field =~ s/"/""/g;
+        return '"' . $field . '"';
+    }
+    return $field;
+}
+
+#----------------------------------------------------------------
+sub csv_row(@) {
+    my (@fields) = @_;
+    return join( ',', map { csv_field($_) } @fields ) . "\n";
+}
+
+#----------------------------------------------------------------
+sub emit_csv(@) {
+    print csv_row(@_);
+    return;
+}
+
+#----------------------------------------------------------------
+sub progress($) {
+    my ($message) = @_;
+    print STDERR $message;
+    return;
+}
+
+#----------------------------------------------------------------
+sub sort_ipv4(@) {
+    my (@ips) = @_;
+    return sort {
+        unpack( 'N', inet_aton($a) ) <=> unpack( 'N', inet_aton($b) )
+    } @ips;
 }
 
 #----------------------------------------------------------------
@@ -441,21 +511,25 @@ sub scan_host($) {
     my $snmp_ver;
     my $snmp_string;
 
-    print "$ip: " if $VERBOSE;
+    progress("$ip: ") if $VERBOSE;
 
-    if ( !ping_target($ip) ) {
-        print "SKIP\n" if $VERBOSE;
+    if ($SKIP_PING) {
+        progress("\n")                         if $VERBOSE;
+        progress("SKIP PING $ip, continue\n") if $DEBUG;
+    }
+    elsif ( !ping_target($ip) ) {
+        progress("SKIP\n") if $VERBOSE;
         return;
     }
     else {
-        print "\n"                       if $VERBOSE;
-        print "PINGABLE $ip, continue\n" if $DEBUG;
+        progress("\n")                       if $VERBOSE;
+        progress("PINGABLE $ip, continue\n") if $DEBUG;
     }
 
-  VERSION: foreach my $v (@SNMPVER) {
+    foreach my $v (@SNMPVER) {
         $snmp_ver = $v;
 
-        print "\tSNMP VER: $v\n" if $VERBOSE;
+        progress("\tSNMP VER: $v\n") if $VERBOSE;
 
         foreach my $s (@SNMP) {
             my $session;
@@ -465,28 +539,31 @@ sub scan_host($) {
             my $sysuptime;
             $snmp_string = $s;
 
-            print "\t\tSNMP STR: " . redact_community($s) . "\n" if $VERBOSE;
+            progress( "\t\tSNMP STR: " . redact_community($s) . "\n" ) if $VERBOSE;
 
             if ( defined( $session = open_snmp_session( $ip, $snmp_string, $snmp_ver ) ) ) {
                 my $result_ref;
+                my $match;
 
                 #
                 # IF THE FIRST QUERY MISSES, SKIP THE REST AND GO TO THE NEXT STRING/VER
                 #
                 if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSNAME ) ) ) {
-                    print "SYSNAME: Unknown\n"  if $DEBUG;
-                    print "\t\t\tNO RESPONSE\n" if $VERBOSE;
+                    progress("SYSNAME: Unknown\n")  if $DEBUG;
+                    progress("\t\t\tNO RESPONSE\n") if $VERBOSE;
+                    close_snmp_session($session);
                     next;
                 }
                 $sysname = oid_value( $result_ref, $SNMP_OID_SYSNAME );
                 if ( !defined $sysname ) {
-                    print "SYSNAME: Unknown\n"  if $DEBUG;
-                    print "\t\t\tNO RESPONSE\n" if $VERBOSE;
+                    progress("SYSNAME: Unknown\n")  if $DEBUG;
+                    progress("\t\t\tNO RESPONSE\n") if $VERBOSE;
+                    close_snmp_session($session);
                     next;
                 }
 
                 if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSLOC ) ) ) {
-                    print "LOCATION: Unknown\n" if $DEBUG;
+                    progress("LOCATION: Unknown\n") if $DEBUG;
                     $sysloc = 'none found';
                 }
                 else {
@@ -495,7 +572,7 @@ sub scan_host($) {
                 }
 
                 if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSCONT ) ) ) {
-                    print "CONTACT: Unknown\n" if $DEBUG;
+                    progress("CONTACT: Unknown\n") if $DEBUG;
                     $syscont = 'none found';
                 }
                 else {
@@ -504,7 +581,7 @@ sub scan_host($) {
                 }
 
                 if ( !( $result_ref = get_snmp_oid( $session, $SNMP_OID_SYSUPTIME ) ) ) {
-                    print "SYSUPTIME: Unknown\n" if $DEBUG;
+                    progress("SYSUPTIME: Unknown\n") if $DEBUG;
                     $sysuptime = 'none found';
                 }
                 else {
@@ -512,7 +589,7 @@ sub scan_host($) {
                     $sysuptime = 'none found' unless defined $sysuptime;
                 }
 
-                my $match = {
+                $match = {
                     $SYSNAME    => $sysname,
                     $SYSLOC     => $sysloc,
                     $SYSCONT    => $syscont,
@@ -522,17 +599,18 @@ sub scan_host($) {
                     $SNMPREADY  => 1,
                 };
 
-                print "SYSNAME: '$sysname'\n"       if $DEBUG;
-                print "SYSLOC: '$sysloc'\n"         if $DEBUG;
-                print "SYSCONT: '$syscont'\n"       if $DEBUG;
-                print "SYSUPTIME: '$sysuptime'\n"   if $DEBUG;
-                print "SYSVER: '$snmp_ver'\n"       if $DEBUG;
-                print "SYSSTRING: '" . redact_community($snmp_string) . "'\n" if $DEBUG;
+                progress("SYSNAME: '$sysname'\n")       if $DEBUG;
+                progress("SYSLOC: '$sysloc'\n")         if $DEBUG;
+                progress("SYSCONT: '$syscont'\n")       if $DEBUG;
+                progress("SYSUPTIME: '$sysuptime'\n")   if $DEBUG;
+                progress("SYSVER: '$snmp_ver'\n")       if $DEBUG;
+                progress( "SYSSTRING: '" . redact_community($snmp_string) . "'\n" ) if $DEBUG;
 
+                close_snmp_session($session);
                 return $match;
             }
             else {
-                print "Cannot open session: $ip, " . redact_community($snmp_string) . ", $snmp_ver\n" if $DEBUG;
+                progress( "Cannot open session: $ip, " . redact_community($snmp_string) . ", $snmp_ver\n" ) if $DEBUG;
             }
         }
     }

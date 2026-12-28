@@ -7,6 +7,11 @@ use Test::More;
 my $script = "$FindBin::Bin/../snmpscan.pl";
 require $script;
 
+{
+    package FakeSession;
+    sub close { return 1 }
+}
+
 sub write_file {
     my ( $path, $content ) = @_;
     open( my $fh, '>', $path ) or die "Unable to write $path: $!";
@@ -26,10 +31,11 @@ sub capture_run {
     return $stdout;
 }
 
-my $dir  = tempdir( CLEANUP => 1 );
-my $snmp = "$dir/communities.txt";
-my $cidr = "$dir/cidrs.txt";
-my $one  = "$dir/one-host.txt";
+my $header = "ip,snmp_version,community,sysName,sysLocation,sysContact,sysUpTime\n";
+my $dir    = tempdir( CLEANUP => 1 );
+my $snmp   = "$dir/communities.txt";
+my $cidr   = "$dir/cidrs.txt";
+my $one    = "$dir/one-host.txt";
 write_file( $snmp, "public\n" );
 write_file( $cidr, "192.0.2.10/32\n192.0.2.11/32\n" );
 write_file( $one,  "192.0.2.10/32\n" );
@@ -40,7 +46,7 @@ write_file( $one,  "192.0.2.10/32\n" );
     *main::open_snmp_session = sub ($$$) { die 'SNMP must not run when ping fails' };
 
     my $stdout = capture_run( '-S', $snmp, '-C', $cidr );
-    is( $stdout, '', 'hosts that fail ping produce no CSV rows' );
+    is( $stdout, $header, 'hosts that fail ping produce a header and no CSV rows' );
 }
 
 {
@@ -70,7 +76,7 @@ write_file( $one,  "192.0.2.10/32\n" );
     my $stdout = capture_run( '-S', $snmp, '-C', $cidr );
     is(
         $stdout,
-        "192.0.2.10,snmpv2,********,core-sw1,rack-12,noc\n",
+        $header . "192.0.2.10,snmpv2,********,core-sw1,rack-12,noc,12345\n",
         'successful SNMPv2 match prints one CSV row with the community redacted'
     );
     ok( scalar(@opened) >= 1, 'scan opens an SNMP session for the pingable host' );
@@ -86,7 +92,7 @@ write_file( $one,  "192.0.2.10/32\n" );
     *main::get_snmp_oid      = sub ($$) { die 'OID query must not run without a session' };
 
     my $stdout = capture_run( '-S', $snmp, '-C', $one );
-    is( $stdout, '', 'hosts that refuse every SNMP session produce no CSV rows' );
+    is( $stdout, $header, 'hosts that refuse every SNMP session produce a header and no CSV rows' );
 }
 
 {
@@ -110,7 +116,7 @@ write_file( $one,  "192.0.2.10/32\n" );
     my $stdout = capture_run( '-s', '-S', $snmp, '-C', $one );
     is(
         $stdout,
-        "192.0.2.10,snmpv2,public,core-sw1,rack-12,noc\n",
+        $header . "192.0.2.10,snmpv2,public,core-sw1,rack-12,noc,12345\n",
         '-s writes the matching community string in cleartext'
     );
 }
