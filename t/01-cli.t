@@ -41,12 +41,17 @@ sub run_cli {
     like( $stdout, qr/-S File of SNMP Strings to use/, '-h documents -S' );
     like( $stdout, qr/-n Dry Run/, '-h documents -n' );
     like( $stdout, qr/-d Turn on DEBUG/, '-h documents -d' );
+    like( $stdout, qr/-s Show community strings in cleartext/, '-h documents -s' );
+    like( $stdout, qr/-t SNMP timeout in seconds/, '-h documents -t' );
+    like( $stdout, qr/-r SNMP retries/, '-h documents -r' );
+    like( $stdout, qr/-p Ping timeout in seconds/, '-h documents -p' );
+    like( $stdout, qr/-j Worker concurrency/, '-h documents -j' );
 }
 
 {
     my ( $status, $stdout ) = run_cli('-V');
     is( $status, 0, '-V exits 0' );
-    like( $stdout, qr/^snmpscan\.pl: 0\.9\.1\n\z/, '-V prints the current version' );
+    like( $stdout, qr/^snmpscan\.pl: v0\.1\.0\n\z/, '-V prints the current version' );
 }
 
 {

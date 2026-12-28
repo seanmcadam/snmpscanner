@@ -70,8 +70,8 @@ write_file( $one,  "192.0.2.10/32\n" );
     my $stdout = capture_run( '-S', $snmp, '-C', $cidr );
     is(
         $stdout,
-        "192.0.2.10,snmpv2,public,core-sw1,rack-12,noc\n",
-        'successful SNMPv2 match prints one CSV row for the reachable host'
+        "192.0.2.10,snmpv2,********,core-sw1,rack-12,noc\n",
+        'successful SNMPv2 match prints one CSV row with the community redacted'
     );
     ok( scalar(@opened) >= 1, 'scan opens an SNMP session for the pingable host' );
     is( $opened[0][0], '192.0.2.10', 'first session targets the pingable address' );
@@ -87,6 +87,32 @@ write_file( $one,  "192.0.2.10/32\n" );
 
     my $stdout = capture_run( '-S', $snmp, '-C', $one );
     is( $stdout, '', 'hosts that refuse every SNMP session produce no CSV rows' );
+}
+
+{
+    no warnings 'redefine';
+    *main::ping_target = sub ($) { return 1 };
+    *main::open_snmp_session = sub ($$$) {
+        my ( $ip, $comm, $ver ) = @_;
+        return bless { ip => $ip, comm => $comm, ver => $ver }, 'FakeSession';
+    };
+    *main::get_snmp_oid = sub ($$) {
+        my ( $session, $oid ) = @_;
+        my %value = (
+            '.1.3.6.1.2.1.1.5.0' => 'core-sw1',
+            '.1.3.6.1.2.1.1.6.0' => 'rack-12',
+            '.1.3.6.1.2.1.1.4.0' => 'noc',
+            '.1.3.6.1.2.1.1.3.0' => '12345',
+        );
+        return { $oid => $value{$oid} };
+    };
+
+    my $stdout = capture_run( '-s', '-S', $snmp, '-C', $one );
+    is(
+        $stdout,
+        "192.0.2.10,snmpv2,public,core-sw1,rack-12,noc\n",
+        '-s writes the matching community string in cleartext'
+    );
 }
 
 done_testing;
