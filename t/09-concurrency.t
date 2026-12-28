@@ -7,6 +7,11 @@ use Test::More;
 my $script = "$FindBin::Bin/../snmpscan.pl";
 require $script;
 
+{
+    package FakeSession;
+    sub close { return 1 }
+}
+
 sub write_file {
     my ( $path, $content ) = @_;
     open( my $fh, '>', $path ) or die "Unable to write $path: $!";
@@ -31,9 +36,10 @@ sub capture_run {
     return ( $ok, $stdout, $stderr, $@ );
 }
 
-my $dir  = tempdir( CLEANUP => 1 );
-my $snmp = "$dir/communities.txt";
-my $cidr = "$dir/cidrs.txt";
+my $header = "ip,snmp_version,community,sysName,sysLocation,sysContact,sysUpTime\n";
+my $dir    = tempdir( CLEANUP => 1 );
+my $snmp   = "$dir/communities.txt";
+my $cidr   = "$dir/cidrs.txt";
 write_file( $snmp, "public\n" );
 write_file( $cidr, "192.0.2.10/32\n192.0.2.11/32\n192.0.2.12/32\n" );
 
@@ -66,8 +72,9 @@ write_file( $cidr, "192.0.2.10/32\n192.0.2.11/32\n192.0.2.12/32\n" );
     is( $stderr, '', 'concurrent scan writes nothing to stderr' );
     is(
         $stdout,
-        "192.0.2.10,snmpv2,********,sw-a,rack-12,noc\n"
-          . "192.0.2.11,snmpv2,********,sw-b,rack-12,noc\n",
+        $header
+          . "192.0.2.10,snmpv2,********,sw-a,rack-12,noc,12345\n"
+          . "192.0.2.11,snmpv2,********,sw-b,rack-12,noc,12345\n",
         'concurrency 2 still emits CSV for reachable hosts and skips ping failures'
     );
 }

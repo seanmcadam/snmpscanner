@@ -7,6 +7,11 @@ use Test::More;
 my $script = "$FindBin::Bin/../snmpscan.pl";
 require $script;
 
+{
+    package FakeSession;
+    sub close { return 1 }
+}
+
 sub write_file {
     my ( $path, $content ) = @_;
     open( my $fh, '>', $path ) or die "Unable to write $path: $!";
@@ -17,13 +22,17 @@ sub write_file {
 sub capture_run {
     my (@args) = @_;
     my $stdout = '';
+    my $stderr = '';
     {
         local *STDOUT;
+        local *STDERR;
         open( STDOUT, '>', \$stdout ) or die "Unable to capture stdout: $!";
+        open( STDERR, '>', \$stderr ) or die "Unable to capture stderr: $!";
         run(@args);
         close STDOUT;
+        close STDERR;
     }
-    return $stdout;
+    return ( $stdout, $stderr );
 }
 
 my $dir  = tempdir( CLEANUP => 1 );
@@ -50,12 +59,13 @@ write_file( $cidr, "192.0.2.10/32\n" );
         return { $oid => $value{$oid} };
     };
 
-    my $stdout = capture_run( '-v', '-d', '-S', $snmp, '-C', $cidr );
-    unlike( $stdout, qr/s3cret-community/, 'verbose and debug output omit the cleartext community by default' );
-    like( $stdout, qr/\*\*\*\*\*\*\*\*/, 'verbose and debug output show the redaction marker' );
+    my ( $stdout, $stderr ) = capture_run( '-v', '-d', '-S', $snmp, '-C', $cidr );
+    unlike( $stderr, qr/s3cret-community/, 'verbose and debug output omit the cleartext community by default' );
+    like( $stderr, qr/\*\*\*\*\*\*\*\*/, 'verbose and debug output show the redaction marker' );
+    unlike( $stdout, qr/s3cret-community/, 'CSV omits the cleartext community by default' );
     like(
         $stdout,
-        qr/192\.0\.2\.10,snmpv2,\*\*\*\*\*\*\*\*,core-sw1,rack-12,noc/,
+        qr/192\.0\.2\.10,snmpv2,\*\*\*\*\*\*\*\*,core-sw1,rack-12,noc,12345/,
         'CSV redacts the community column by default'
     );
 }
@@ -78,11 +88,11 @@ write_file( $cidr, "192.0.2.10/32\n" );
         return { $oid => $value{$oid} };
     };
 
-    my $stdout = capture_run( '-v', '-d', '-s', '-S', $snmp, '-C', $cidr );
-    like( $stdout, qr/s3cret-community/, '-s restores cleartext community strings in logs and CSV' );
+    my ( $stdout, $stderr ) = capture_run( '-v', '-d', '-s', '-S', $snmp, '-C', $cidr );
+    like( $stderr, qr/s3cret-community/, '-s restores cleartext community strings in logs' );
     like(
         $stdout,
-        qr/192\.0\.2\.10,snmpv2,s3cret-community,core-sw1,rack-12,noc/,
+        qr/192\.0\.2\.10,snmpv2,s3cret-community,core-sw1,rack-12,noc,12345/,
         '-s writes the community column in cleartext'
     );
 }

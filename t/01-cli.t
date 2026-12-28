@@ -45,7 +45,9 @@ sub run_cli {
     like( $stdout, qr/-t SNMP timeout in seconds/, '-h documents -t' );
     like( $stdout, qr/-r SNMP retries/, '-h documents -r' );
     like( $stdout, qr/-p Ping timeout in seconds/, '-h documents -p' );
+    like( $stdout, qr/-P Skip ICMP ping/, '-h documents -P' );
     like( $stdout, qr/-j Worker concurrency/, '-h documents -j' );
+    like( $stdout, qr/-m Minimum CIDR prefix length/, '-h documents -m' );
 }
 
 {
@@ -55,16 +57,26 @@ sub run_cli {
 }
 
 {
-    my ( $status, $stdout ) = run_cli();
-    is( $status, 0, 'missing -S currently exits 0' );
-    like( $stdout, qr/Missing SNMP String input file/, 'missing -S is reported' );
-    like( $stdout, qr/snmpscan\.pl \[options\]/, 'missing -S prints usage' );
+    my ( $status, $stdout, $stderr ) = run_cli();
+    isnt( $status, 0, 'missing -S exits non-zero' );
+    like( $stderr, qr/Missing SNMP String input file/, 'missing -S is reported on stderr' );
+    like( $stderr, qr/snmpscan\.pl \[options\]/, 'missing -S prints usage on stderr' );
+    is( $stdout, '', 'missing -S writes nothing to stdout' );
 }
 
 {
-    my ( $status, $stdout ) = run_cli( '-S', 'communities.txt' );
-    is( $status, 0, 'missing -C currently exits 0' );
-    like( $stdout, qr/Missing CIDR Input file/, 'missing -C is reported' );
+    my ( $status, $stdout, $stderr ) = run_cli( '-S', 'communities.txt' );
+    isnt( $status, 0, 'missing -C exits non-zero' );
+    like( $stderr, qr/Missing CIDR Input file/, 'missing -C is reported on stderr' );
+    is( $stdout, '', 'missing -C writes nothing to stdout' );
+}
+
+{
+    my ( $status, $stdout, $stderr ) = run_cli('-Z');
+    isnt( $status, 0, 'unknown option exits non-zero' );
+    like( $stderr, qr/Unknown option: Z/, 'unknown option is reported by getopts' );
+    like( $stderr, qr/Invalid option/, 'unknown option is treated as a usage error' );
+    is( $stdout, '', 'unknown option writes nothing to stdout' );
 }
 
 {
