@@ -74,7 +74,7 @@ Readonly our @CSV_HEADER           => qw(
   ip snmp_version community sysName sysLocation sysContact sysUpTime
 );
 
-my $VERSION   = "v0.1.0";
+my $VERSION   = "v0.2.0";
 my $DEBUG     = 0;
 my $DRYRUN    = 0;
 my $VERBOSE   = 0;

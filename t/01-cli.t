@@ -53,7 +53,7 @@ sub run_cli {
 {
     my ( $status, $stdout ) = run_cli('-V');
     is( $status, 0, '-V exits 0' );
-    like( $stdout, qr/^snmpscan\.pl: v0\.1\.0\n\z/, '-V prints the current version' );
+    like( $stdout, qr/^snmpscan\.pl: v0\.2\.0\n\z/, '-V prints the current version' );
 }
 
 {

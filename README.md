@@ -44,7 +44,7 @@ snmpscan.pl -S <community-file> -C <cidr-file> [options]
 | `-P` | Skip ICMP ping and probe SNMP directly |
 | `-j COUNT` | Worker concurrency (default `1`) |
 | `-m PREFIX` | Minimum CIDR prefix length (default `16`) |
-| `-V` | Print `snmpscan.pl: v0.1.0` and exit |
+| `-V` | Print `snmpscan.pl: v0.2.0` and exit |
 | `-h` | Print usage and exit |
 
 ## Input files
